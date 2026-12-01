@@ -66,9 +66,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="${GITHUB_REF_NAME}"
-          gh release create "${tag}" \
-            main.js manifest.json styles.css \
-            --title "OpenCode ${tag}" \
-            --target "${GITHUB_SHA}" \
-            --notes "OpenCode for Obsidian ${tag}. Install via BRAT or copy main.js, manifest.json and styles.css into <vault>/.obsidian/plugins/opencode-obsidian/." \
-            --verify-tag
+          title="OpenCode ${tag}"
+          notes="OpenCode for Obsidian ${tag}. Install via BRAT or copy main.js, manifest.json and styles.css into <vault>/.obsidian/plugins/opencode-obsidian/."
+          # Releases are often created manually first. Make re-runs and tag
+          # pushes idempotent by updating the existing release instead of
+          # failing with "a release with the same tag name already exists".
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            echo "Release ${tag} already exists — updating assets and notes."
+            gh release upload "${tag}" main.js manifest.json styles.css --clobber
+            gh release edit "${tag}" --title "${title}" --notes "${notes}"
+          else
+            gh release create "${tag}" \
+              main.js manifest.json styles.css \
+              --title "${title}" \
+              --target "${GITHUB_SHA}" \
+              --notes "${notes}" \
+              --verify-tag
+          fi
