@@ -195,7 +195,35 @@ export function buildChangeGroups(baseline: string, current: string): ChangeGrou
 		emitBlock(oldBlock, newBlock, baseAnchor, curAnchor, index, current, nextId, groups);
 	}
 
-	return groups;
+	return coalesceDeletions(groups);
+}
+
+/**
+ * A deleted line is sometimes split into its content and a bare newline (for
+ * the adjacent empty line). Both sit at the same anchor, so merge them into
+ * one group to avoid duplicate per-change buttons for one deleted line.
+ */
+function coalesceDeletions(groups: ChangeGroup[]): ChangeGroup[] {
+	const out: ChangeGroup[] = [];
+	for (const group of groups) {
+		const prev = out[out.length - 1];
+		if (
+			prev &&
+			!prev.newText &&
+			!group.newText &&
+			prev.curStart === group.curStart &&
+			prev.curEnd === group.curEnd &&
+			prev.line === group.line &&
+			prev.baseEnd === group.baseStart &&
+			(/^\n+$/.test(prev.oldText) || /^\n+$/.test(group.oldText))
+		) {
+			prev.oldText += group.oldText;
+			prev.baseEnd = group.baseEnd;
+			continue;
+		}
+		out.push(group);
+	}
+	return out;
 }
 
 function emitBlock(
@@ -228,19 +256,29 @@ function emitBlock(
 			}
 			continue;
 		}
-		emitWordChanges(oldLine, newLine, index, nextId, out);
+		const collapsed = emitWordChanges(oldLine, newLine, index, nextId, out);
 		if (oldLine.hasNewline !== newLine.hasNewline) {
-			addGroup(
-				out,
-				nextId,
-				oldLine.end,
-				oldLine.nextStart,
-				newLine.end,
-				newLine.nextStart,
-				oldLine.hasNewline ? "\n" : "",
-				newLine.hasNewline ? "\n" : "",
-				lineAt(index, newLine.end),
-			);
+			if (collapsed && out.length > 0) {
+				// Fold a trailing-newline difference into the whole-line group so
+				// reverting it restores the exact old text at end of file.
+				const group = out[out.length - 1];
+				group.baseEnd = oldLine.nextStart;
+				group.curEnd = newLine.nextStart;
+				if (oldLine.hasNewline) group.oldText += "\n";
+				if (newLine.hasNewline) group.newText += "\n";
+			} else {
+				addGroup(
+					out,
+					nextId,
+					oldLine.end,
+					oldLine.nextStart,
+					newLine.end,
+					newLine.nextStart,
+					oldLine.hasNewline ? "\n" : "",
+					newLine.hasNewline ? "\n" : "",
+					lineAt(index, newLine.end),
+				);
+			}
 		}
 	}
 
@@ -290,8 +328,27 @@ function emitWordChanges(
 	index: LineIndex,
 	nextId: (oldText: string, newText: string) => string,
 	out: ChangeGroup[],
-): void {
+): boolean {
 	const parts = diffWordsWithSpace(oldLine.text, newLine.text);
+
+	// A line that is rewritten from scratch should read as one replacement
+	// (one struck-through old line, one inserted new line), not as a word
+	// salad with a strike-through on every other word.
+	if (isWholeLineReplacement(oldLine.text, newLine.text, parts)) {
+		addGroup(
+			out,
+			nextId,
+			oldLine.start,
+			oldLine.end,
+			newLine.start,
+			newLine.end,
+			oldLine.text,
+			newLine.text,
+			lineAt(index, newLine.start),
+		);
+		return true;
+	}
+
 	let oldPos = oldLine.start;
 	let newPos = newLine.start;
 	let active = false;
@@ -340,6 +397,38 @@ function emitWordChanges(
 		}
 	}
 	flush();
+	return false;
+}
+
+/**
+ * True when two lines share too little text to be usefully word-diffed.
+ * Pure insertions/deletions are already one group and never need collapsing.
+ */
+function isWholeLineReplacement(
+	oldText: string,
+	newText: string,
+	parts: Array<{ value: string; added?: boolean; removed?: boolean }>,
+): boolean {
+	if (!oldText || !newText) return false;
+	const maxLength = Math.max(oldText.length, newText.length);
+	if (maxLength === 0) return false;
+	let unchanged = 0;
+	let groupCount = 0;
+	let active = false;
+	for (const part of parts) {
+		if (!part.added && !part.removed) {
+			unchanged += part.value.length;
+			active = false;
+			continue;
+		}
+		if (!active) {
+			groupCount++;
+			active = true;
+		}
+	}
+	// A single changed span is already one readable replacement; collapsing
+	// would only hide which part of the line was inserted.
+	return groupCount >= 2 && unchanged / maxLength < 0.5;
 }
 
 function addGroup(

@@ -40,6 +40,8 @@ export interface ReviewRender {
 	onRevertLine: (line: number) => void;
 	onAcceptAll: () => void;
 	onRevertAll: () => void;
+	/** Called after the user changes the document, so review state can resync. */
+	onDocChanged?: () => void;
 }
 
 const setReviewEffect = StateEffect.define<ReviewRender | null>();
@@ -65,6 +67,7 @@ const INSTALL_KEY = Symbol.for("opencode-sync.review-cm");
 interface InstalledReview {
 	effect: typeof setReviewEffect;
 	field: typeof reviewField;
+	onDocChanged: (() => void) | null;
 }
 
 function installedReview(view: EditorView): InstalledReview | undefined {
@@ -75,15 +78,28 @@ function installedReview(view: EditorView): InstalledReview | undefined {
 function installReview(view: EditorView): InstalledReview {
 	const existing = installedReview(view);
 	if (existing) return existing;
-	view.dispatch({ effects: StateEffect.appendConfig.of([reviewField]) });
-	const installed: InstalledReview = { effect: setReviewEffect, field: reviewField };
+	const installed: InstalledReview = {
+		effect: setReviewEffect,
+		field: reviewField,
+		onDocChanged: null,
+	};
 	(view as unknown as Record<symbol, InstalledReview>)[INSTALL_KEY] = installed;
+	view.dispatch({
+		effects: StateEffect.appendConfig.of([
+			reviewField,
+			EditorView.updateListener.of((update) => {
+				if (!update.docChanged) return;
+				installed.onDocChanged?.();
+			}),
+		]),
+	});
 	return installed;
 }
 
 function dispatchReview(view: EditorView, render: ReviewRender): boolean {
 	try {
 		const installed = installReview(view);
+		installed.onDocChanged = render.onDocChanged ?? null;
 		view.dispatch({ effects: installed.effect.of(render) });
 		return true;
 	} catch {
@@ -104,6 +120,7 @@ export function applyReview(view: EditorView, render: ReviewRender): void {
 export function clearReview(view: EditorView): void {
 	const installed = installedReview(view);
 	if (!installed) return;
+	installed.onDocChanged = null;
 	try {
 		view.dispatch({ effects: installed.effect.of(null) });
 	} catch {
@@ -117,6 +134,7 @@ function clamp(value: number, min: number, max: number): number {
 
 function buildDecorations(render: ReviewRender, doc: { length: number; lines: number; line(n: number): { from: number; to: number } }): DecorationSet {
 	const ranges: Range<Decoration>[] = [];
+	const lineInfo = new Map(render.lines.map((info) => [info.line, info]));
 
 	for (const info of render.lines) {
 		if (info.line < 0 || info.line >= doc.lines) continue;
@@ -154,16 +172,25 @@ function buildDecorations(render: ReviewRender, doc: { length: number; lines: nu
 				}).range(from),
 			);
 		}
-		// Keep the action buttons on the visible line when a whole line (with
-		// its trailing newline) was inserted.
-		const actionsPos =
-			group.newText.endsWith("\n") && to > from ? to - 1 : to;
-		ranges.push(
-			Decoration.widget({
-				widget: new GroupActionsWidget(render, group),
-				side: 1,
-			}).range(actionsPos),
-		);
+		// Whole-line insert/delete/replace already has line-level buttons. Do
+		// not render a second identical pair just because group == line.
+		const info = lineInfo.get(group.line);
+		const line =
+			group.line >= 0 && group.line < doc.lines ? doc.line(group.line + 1) : null;
+		const wholeLineOnly =
+			info?.count === 1 && line !== null && isWholeLineGroup(group, line, from, to);
+		if (!wholeLineOnly) {
+			// Keep the action buttons on the visible line when a whole line (with
+			// its trailing newline) was inserted.
+			const actionsPos =
+				group.newText.endsWith("\n") && to > from ? to - 1 : to;
+			ranges.push(
+				Decoration.widget({
+					widget: new GroupActionsWidget(render, group),
+					side: 1,
+				}).range(actionsPos),
+			);
+		}
 	}
 
 	for (const info of render.lines) {
@@ -178,6 +205,27 @@ function buildDecorations(render: ReviewRender, doc: { length: number; lines: nu
 	}
 
 	return Decoration.set(ranges, true);
+}
+
+function isWholeLineGroup(
+	group: ReviewRenderGroup,
+	line: { from: number; to: number },
+	from: number,
+	to: number,
+): boolean {
+	if (group.oldText && !group.newText) {
+		// Full lines are deleted including their newline; they are anchored at
+		// the start of the next surviving line. The last line may have no
+		// newline, so also accept an empty anchor line.
+		return group.oldText.endsWith("\n") || (from === line.from && from === line.to);
+	}
+	if (!group.oldText && group.newText) {
+		// Whole inserted line, with or without a trailing newline.
+		return from === line.from && to >= line.to;
+	}
+	// Collapsed whole-line replacement covers the complete line content (and
+	// at end of file possibly its newline).
+	return from === line.from && to >= line.to;
 }
 
 /** Prevents the editor from moving the cursor when a review button is pressed. */

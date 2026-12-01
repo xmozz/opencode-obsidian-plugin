@@ -49,6 +49,34 @@ test("deleted and inserted whole lines keep their newlines", () => {
 	assert.equal(inserted[0].newText, "b\n");
 });
 
+test("a completely rewritten line collapses into one replacement group", () => {
+	const groups = buildChangeGroups(
+		"An old line that will disappear\n",
+		"Something completely different here\n",
+	);
+	assert.equal(groups.length, 1);
+	assert.equal(groups[0].oldText, "An old line that will disappear");
+	assert.equal(groups[0].newText, "Something completely different here");
+});
+
+test("a collapsed whole-line replacement keeps an EOF newline difference", () => {
+	const before = "An old line that will disappear\n";
+	const after = "Something completely different here";
+	const groups = buildChangeGroups(before, after);
+	assert.equal(groups.length, 1);
+	assert.equal(revertGroups(after, groups), before);
+});
+
+test("a deleted line and its adjacent blank line are one group", () => {
+	const before = "# H\n\nKeep\n\nDelete me.\n\nAnother\n";
+	const after = "# H\n\nKeep\nInserted\n\nAnother\n";
+	const groups = buildChangeGroups(before, after);
+	const deleted = groups.filter((group) => group.newText === "");
+	assert.equal(deleted.length, 1);
+	assert.equal(deleted[0].oldText, "Delete me.\n\n");
+	assert.equal(revertGroups(after, groups), before);
+});
+
 test("multi-line change is split per line", () => {
 	const groups = buildChangeGroups("a\nb\nc\n", "a\nX\nY\nc\n");
 	assert.deepEqual(texts(groups), [

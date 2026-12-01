@@ -31,6 +31,22 @@ export interface ReviewEntry {
 	deleted: boolean;
 }
 
+/** Maps a position in `oldText` to the same spot after the diff changes. */
+function mapPosition(pos: number, changes: ChangeGroup[]): number {
+	let delta = 0;
+	for (const change of changes) {
+		if (change.baseEnd <= pos) {
+			delta += change.curEnd - change.curStart - (change.baseEnd - change.baseStart);
+			continue;
+		}
+		if (change.baseStart >= pos) break;
+		if (change.baseStart === change.baseEnd) return change.curStart;
+		return change.curStart + Math.min(pos - change.baseStart, change.curEnd - change.curStart);
+	}
+	return pos + delta;
+}
+
+
 interface ToolInfo {
 	name: string;
 	input: Record<string, unknown>;
@@ -368,6 +384,9 @@ export class ReviewController {
 		if (Math.max(before.length, after.length) > 1_500_000) return false;
 		const existing = this.entries.get(path);
 		if (existing) {
+			// Fold user edits made between turns into the baseline first, so a
+			// later turn cannot turn them into fake "agent" changes.
+			this.syncUserEdit(existing, before);
 			existing.live = after;
 			existing.deleted = missing;
 			existing.groups = buildChangeGroups(existing.baseline, after);
@@ -412,7 +431,7 @@ export class ReviewController {
 		const entry = this.entries.get(file);
 		if (!entry) return;
 		const current = await this.currentText(entry);
-		this.recompute(entry, current);
+		this.syncUserEdit(entry, current);
 		const group = entry.groups.find((candidate) => candidate.id === id);
 		if (!group) {
 			this.refresh(file);
@@ -426,7 +445,7 @@ export class ReviewController {
 		const entry = this.entries.get(file);
 		if (!entry) return;
 		const current = await this.currentText(entry);
-		this.recompute(entry, current);
+		this.syncUserEdit(entry, current);
 		const group = entry.groups.find((candidate) => candidate.id === id);
 		if (!group) {
 			this.refresh(file);
@@ -443,7 +462,7 @@ export class ReviewController {
 		const entry = this.entries.get(file);
 		if (!entry) return;
 		const current = await this.currentText(entry);
-		this.recompute(entry, current);
+		this.syncUserEdit(entry, current);
 		const groups = groupsForLine(entry.groups, line);
 		if (groups.length === 0) return;
 		entry.baseline = acceptGroups(entry.baseline, groups);
@@ -454,7 +473,7 @@ export class ReviewController {
 		const entry = this.entries.get(file);
 		if (!entry) return;
 		const current = await this.currentText(entry);
-		this.recompute(entry, current);
+		this.syncUserEdit(entry, current);
 		const groups = groupsForLine(entry.groups, line);
 		if (groups.length === 0) return;
 		const next = revertGroups(current, groups);
@@ -481,7 +500,12 @@ export class ReviewController {
 	async revertAll(file: string): Promise<void> {
 		const entry = this.entries.get(file);
 		if (!entry) return;
-		await this.writeText(entry, entry.baseline, null, entry.created);
+		const current = await this.currentText(entry);
+		this.syncUserEdit(entry, current);
+		// Reverting only the tracked groups keeps manual edits the user made
+		// after the agent turn (instead of restoring the whole old file).
+		const next = revertGroups(current, entry.groups);
+		await this.writeText(entry, next, null, entry.created);
 		this.removeEntry(file);
 	}
 
@@ -509,6 +533,30 @@ export class ReviewController {
 		}
 		this.refresh(entry.file);
 		this.emit();
+	}
+
+	/**
+	 * Folds manual edits into the baseline so they are never reported as agent
+	 * changes. Existing agent groups are kept and shifted through the edit.
+	 * Pure insertions (e.g. an inserted line) keep their marker even when the
+	 * user edits the inserted text — the whole inserted span stays reviewable.
+	 */
+	private syncUserEdit(entry: ReviewEntry, text: string): void {
+		if (text === entry.live) return;
+		const manual = buildChangeGroups(entry.live, text);
+		const kept: ChangeGroup[] = [];
+		for (const group of entry.groups) {
+			const start = mapPosition(group.curStart, manual);
+			const end = mapPosition(group.curEnd, manual);
+			const newText = text.slice(start, end);
+			if (!group.oldText && !newText) continue;
+			kept.push({ ...group, curStart: start, curEnd: end, newText });
+		}
+		const baseline = revertGroups(text, kept);
+		entry.baseline = baseline;
+		entry.live = text;
+		entry.deleted = false;
+		entry.groups = buildChangeGroups(baseline, text);
 	}
 
 	private async currentText(entry: ReviewEntry): Promise<string> {
@@ -631,6 +679,7 @@ export class ReviewController {
 			onRevertLine: (line) => action(this.revertLine(file, line)),
 			onAcceptAll: () => action(this.acceptAll(file)),
 			onRevertAll: () => action(this.revertAll(file)),
+			onDocChanged: () => this.scheduleRefresh(file),
 		};
 	}
 
@@ -646,31 +695,36 @@ export class ReviewController {
 		}
 
 		let stale = false;
+		let applied = false;
 		for (const view of views) {
 			const cm = editorViewOf(view);
 			if (!cm) continue;
 			const docText = cm.state.doc.toString();
 			if (docText !== entry.live) {
 				if (docText === entry.baseline && entry.live !== entry.baseline) {
-					// Obsidian has not reloaded the agent's write yet.
+					// Obsidian has not reloaded the agent's write / the new file
+					// is still empty in the editor.
 					stale = true;
 					continue;
 				}
-				entry.live = docText;
-				entry.deleted = false;
-				entry.groups = buildChangeGroups(entry.baseline, docText);
+				this.syncUserEdit(entry, docText);
 				if (entry.groups.length === 0) {
 					this.removeEntry(file);
 					return;
 				}
 			}
 			applyReview(cm, this.renderFor(entry));
+			applied = true;
 			this.refreshAttempts.delete(file);
 		}
 
+		// A freshly opened file (especially one the agent just created) can
+		// briefly exist as a view without an editor / with an empty document.
+		// Retry until the editor is ready instead of silently dropping markers.
+		if (!applied && views.length > 0) stale = true;
 		if (stale) {
 			const attempts = (this.refreshAttempts.get(file) ?? 0) + 1;
-			if (attempts <= 8) {
+			if (attempts <= 20) {
 				this.refreshAttempts.set(file, attempts);
 				window.setTimeout(() => {
 					if (!this.disposed && this.entries.has(file)) this.refresh(file);
@@ -690,8 +744,13 @@ export class ReviewController {
 	}
 
 	private scheduleRefresh(path?: string): void {
-		if (path) this.pendingPaths.add(path);
-		else this.pendingAll = true;
+		if (path) {
+			this.pendingPaths.add(path);
+			this.refreshAttempts.delete(path);
+		} else {
+			this.pendingAll = true;
+			this.refreshAttempts.clear();
+		}
 		if (this.refreshTimer !== null) return;
 		this.refreshTimer = window.setTimeout(() => {
 			this.refreshTimer = null;
@@ -787,9 +846,7 @@ export class ReviewController {
 			entry.deleted = true;
 			entry.groups = buildChangeGroups(entry.baseline, "");
 		} else if (text !== entry.live) {
-			entry.live = text;
-			entry.deleted = false;
-			entry.groups = buildChangeGroups(entry.baseline, text);
+			this.syncUserEdit(entry, text);
 		}
 		if (entry.groups.length === 0) {
 			this.removeEntry(file);
