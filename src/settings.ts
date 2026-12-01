@@ -18,6 +18,12 @@ export interface PluginSettings {
 	refreshOnOpen: boolean;
 	/** When true, the "Working" block (reasoning + tool calls) starts expanded. */
 	workingExpanded: boolean;
+	/** Render agent edits inline in the note editor for per-change review. */
+	reviewChanges: boolean;
+	/** Keep the per-change accept/revert buttons visible instead of hover-only. */
+	reviewAlwaysShowButtons: boolean;
+	/** Open the first changed note automatically when a turn finishes. */
+	reviewAutoOpen: boolean;
 }
 
 export const DEFAULT_SETTINGS: PluginSettings = {
@@ -37,6 +43,9 @@ export const DEFAULT_SETTINGS: PluginSettings = {
 	sendWithButtonOnly: false,
 	refreshOnOpen: true,
 	workingExpanded: false,
+	reviewChanges: false,
+	reviewAlwaysShowButtons: false,
+	reviewAutoOpen: false,
 };
 
 export function parseEnvText(text: string): Record<string, string> {

@@ -1,6 +1,6 @@
 {
 	"name": "opencode-obsidian",
-	"version": "0.5.6",
+	"version": "0.6.0",
 	"description": "Obsidian plugin: Grimoire-style OpenCode chat with native shared sessions.",
 	"main": "main.js",
 	"type": "commonjs",
@@ -17,12 +17,15 @@
 	],
 	"license": "MIT",
 	"devDependencies": {
+		"@codemirror/state": "6.7.6",
+		"@codemirror/view": "6.43.13",
 		"@types/node": "^22.0.0",
 		"esbuild": "^0.24.0",
 		"obsidian": "^1.13.1",
 		"typescript": "^5.6.0"
 	},
 	"dependencies": {
-		"@opencode/client": "2.0.26"
+		"@opencode/client": "2.0.26",
+		"diff": "^7.0.0"
 	}
 }

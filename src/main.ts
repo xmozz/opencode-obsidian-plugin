@@ -1,7 +1,9 @@
-import { Plugin, WorkspaceLeaf, Notice, PluginSettingTab, Setting } from "obsidian";
+import { Plugin, WorkspaceLeaf, Notice, PluginSettingTab, Setting, TFile } from "obsidian";
 import { DEFAULT_SETTINGS, type PluginSettings } from "./settings";
 import { connectShared, describeConnectionError, getLastAttempt, type Connection } from "./opencode/connection";
 import { OpenCodeChatView, VIEW_TYPE_OPENCODE } from "./ui/chat-view";
+import { ConfirmModal } from "./ui/confirm-modal";
+import { ReviewController } from "./review/review-store";
 import type { OpenCodeClient } from "@opencode/client";
 
 export default class OpenCodePlugin extends Plugin {
@@ -10,6 +12,7 @@ export default class OpenCodePlugin extends Plugin {
 	endpointUrl = "";
 	sharedService = false;
 	loadedData: Record<string, unknown> | null = null;
+	review!: ReviewController;
 	private connecting = false;
 
 	/** Vault root = opencode project directory. Sessions are scoped to it. */
@@ -37,6 +40,8 @@ export default class OpenCodePlugin extends Plugin {
 		if (typeof legacy.permissionMode !== "string") {
 			this.settings.permissionMode = legacy.autoApprove === true ? "full" : "safe";
 		}
+
+		this.review = new ReviewController(this);
 
 		this.registerView(VIEW_TYPE_OPENCODE, (leaf) => new OpenCodeChatView(leaf, this));
 
@@ -72,6 +77,64 @@ export default class OpenCodePlugin extends Plugin {
 			});
 		}
 
+		this.addCommand({
+			id: "opencode-toggle-change-review",
+			name: "Toggle inline change review",
+			callback: async () => {
+				this.settings.reviewChanges = !this.settings.reviewChanges;
+				await this.saveSettings();
+				this.review.setEnabled(this.settings.reviewChanges);
+				new Notice(
+					this.settings.reviewChanges
+						? "Inline change review on — agent edits will be highlighted in the note."
+						: "Inline change review off.",
+				);
+			},
+		});
+		this.addCommand({
+			id: "opencode-accept-note-changes",
+			name: "Accept all agent changes in current note",
+			checkCallback: (checking) => {
+				const file = this.app.workspace.getActiveFile();
+				if (!file || !this.review.has(file.path)) return false;
+				if (!checking) void this.review.acceptAll(file.path);
+				return true;
+			},
+		});
+		this.addCommand({
+			id: "opencode-revert-note-changes",
+			name: "Revert all agent changes in current note",
+			checkCallback: (checking) => {
+				const file = this.app.workspace.getActiveFile();
+				if (!file || !this.review.has(file.path)) return false;
+				if (!checking) {
+					new ConfirmModal(
+						this.app,
+						"Revert agent changes",
+						`Restore "${file.path}" to its state before the agent edited it?`,
+						"Revert",
+						() => void this.review.revertAll(file.path),
+					).open();
+				}
+				return true;
+			},
+		});
+		this.addCommand({
+			id: "opencode-review-next-change",
+			name: "Review next change",
+			checkCallback: (checking) => {
+				const next = this.review.pending()[0];
+				if (!next) return false;
+				if (!checking) {
+					const target = this.app.vault.getAbstractFileByPath(next.file);
+					if (target instanceof TFile) {
+						void this.app.workspace.getLeaf(false).openFile(target);
+					}
+				}
+				return true;
+			},
+		});
+
 		this.addSettingTab(new OpenCodeSettingTab(this.app, this));
 
 		// Connect lazily but eagerly: shared background service = same sessions as CLI.
@@ -81,6 +144,7 @@ export default class OpenCodePlugin extends Plugin {
 
 	onunload(): void {
 		// Shared service stays alive for the CLI — do NOT stop it here.
+		this.review?.dispose();
 		this.client = null;
 	}
 
@@ -250,6 +314,41 @@ class OpenCodeSettingTab extends PluginSettingTab {
 					this.plugin.settings.permissionReadOnly = v;
 					await this.plugin.saveSettings();
 					this.plugin.chatView()?.applyPermissionMode();
+				}),
+			);
+		containerEl.createEl("h3", { text: "Inline change review" });
+		containerEl.createEl("p", {
+			text: "Shows agent edits directly inside the note editor with word-level highlights and accept/revert buttons. The agent writes the file immediately, so accepting keeps the change and reverting writes the old text back. Review markers exist only in edit/live preview — reading mode and the file itself are never touched.",
+		});
+		new Setting(containerEl)
+			.setName("Review changes inline")
+			.setDesc(
+				"Toggle from the chat composer. When off, the plugin adds no snapshots or decorations at all.",
+			)
+			.addToggle((t) =>
+				t.setValue(this.plugin.settings.reviewChanges).onChange(async (v) => {
+					this.plugin.settings.reviewChanges = v;
+					await this.plugin.saveSettings();
+					this.plugin.review.setEnabled(v);
+				}),
+			);
+		new Setting(containerEl)
+			.setName("Always show review buttons")
+			.setDesc("Keep the ✓/↩ buttons visible instead of revealing them on hover.")
+			.addToggle((t) =>
+				t.setValue(this.plugin.settings.reviewAlwaysShowButtons).onChange(async (v) => {
+					this.plugin.settings.reviewAlwaysShowButtons = v;
+					await this.plugin.saveSettings();
+					this.plugin.review.applyAlwaysShowClass();
+				}),
+			);
+		new Setting(containerEl)
+			.setName("Open changed notes automatically")
+			.setDesc("Open the first changed note when an agent turn finishes.")
+			.addToggle((t) =>
+				t.setValue(this.plugin.settings.reviewAutoOpen).onChange(async (v) => {
+					this.plugin.settings.reviewAutoOpen = v;
+					await this.plugin.saveSettings();
 				}),
 			);
 		new Setting(containerEl)

@@ -1,4 +1,4 @@
-import { ItemView, WorkspaceLeaf, Notice, Menu, getIcon } from "obsidian";
+import { ItemView, WorkspaceLeaf, Notice, Menu, TFile, getIcon } from "obsidian";
 import type { OpenCodeClient } from "@opencode/client";
 import type OpenCodePlugin from "../main";
 import {
@@ -142,6 +142,9 @@ export class OpenCodeChatView extends ItemView {
 	private restrictBtn!: HTMLButtonElement;
 	private attachBtn!: HTMLButtonElement;
 	private forkBtn!: HTMLButtonElement;
+	private reviewBtn!: HTMLButtonElement;
+	private reviewBadge!: HTMLButtonElement;
+	private reviewUnsubscribe: (() => void) | null = null;
 	private sendBtn!: HTMLButtonElement;
 	private histBtn!: HTMLButtonElement;
 	private chipsRow!: HTMLElement;
@@ -232,6 +235,8 @@ export class OpenCodeChatView extends ItemView {
 		}
 		void this.refreshCatalogs();
 		this.startEventLoop();
+		this.reviewUnsubscribe = this.plugin.review.onChange(() => this.renderReviewControls());
+		this.renderReviewControls();
 		if (this.plugin.settings.refreshOnOpen) void this.refreshHistory();
 		this.registerEvent(
 			this.app.workspace.on("active-leaf-change", () => this.syncActiveNote()),
@@ -272,6 +277,8 @@ export class OpenCodeChatView extends ItemView {
 
 	async onClose(): Promise<void> {
 		this.eventAbort?.abort();
+		this.reviewUnsubscribe?.();
+		this.reviewUnsubscribe = null;
 		if (this.fontSizeWheelHandler) {
 			window.removeEventListener("wheel", this.fontSizeWheelHandler, true);
 			this.fontSizeWheelHandler = null;
@@ -394,6 +401,16 @@ export class OpenCodeChatView extends ItemView {
 		right.appendChild(this.attachBtn);
 		right.appendChild(this.restrictBtn);
 		right.appendChild(this.forkBtn);
+
+		this.reviewBtn = el("button", "ocs-icon-btn");
+		setIconOrText(this.reviewBtn, "eye", "👁", "Review agent changes inline");
+		this.reviewBtn.onclick = () => void this.toggleReview();
+		right.appendChild(this.reviewBtn);
+		this.reviewBadge = el("button", "ocs-review-badge ocs-hidden", "");
+		this.reviewBadge.title = "Pending agent changes";
+		this.reviewBadge.onclick = (event) => this.openReviewMenu(event as MouseEvent);
+		right.appendChild(this.reviewBadge);
+
 		this.composerText = document.createElement("textarea");
 		this.composerText.className = "ocs-input";
 		this.composerText.rows = 3;
@@ -500,6 +517,82 @@ export class OpenCodeChatView extends ItemView {
 		composer.appendChild(statusRow);
 
 		this.renderApproveBtn();
+		this.renderReviewControls();
+	}
+
+	private async toggleReview(): Promise<void> {
+		this.plugin.settings.reviewChanges = !this.plugin.settings.reviewChanges;
+		await this.plugin.saveSettings();
+		this.plugin.review.setEnabled(this.plugin.settings.reviewChanges);
+		this.renderReviewControls();
+		new Notice(
+			this.plugin.settings.reviewChanges
+				? "Inline change review on — agent edits are highlighted in the note."
+				: "Inline change review off.",
+		);
+	}
+
+	private renderReviewControls(): void {
+		if (!this.reviewBtn || !this.reviewBadge) return;
+		const enabled = this.plugin.settings.reviewChanges;
+		this.reviewBtn.classList.toggle("ocs-active", enabled);
+		this.reviewBtn.setAttribute("aria-pressed", String(enabled));
+		this.reviewBtn.title = enabled
+			? "Inline change review on — click to turn off"
+			: "Review agent changes inline (click to turn on)";
+		const pending = this.plugin.review.pending();
+		const total = pending.reduce((sum, item) => sum + item.count, 0);
+		if (total === 0) {
+			this.reviewBadge.classList.add("ocs-hidden");
+			this.reviewBadge.textContent = "";
+			return;
+		}
+		this.reviewBadge.classList.remove("ocs-hidden");
+		this.reviewBadge.textContent = `👁 ${total}`;
+		this.reviewBadge.title = `${total} pending change${total === 1 ? "" : "s"} in ${pending.length} file${pending.length === 1 ? "" : "s"} — click to review`;
+	}
+
+	private openReviewMenu(event: MouseEvent): void {
+		const pending = this.plugin.review.pending();
+		if (pending.length === 0) return;
+		const menu = new Menu();
+		for (const item of pending) {
+			menu.addItem((entry) =>
+				entry
+					.setTitle(`${item.file} — ${item.count} change${item.count === 1 ? "" : "s"}`)
+					.setIcon("pencil")
+					.onClick(() => void this.openReviewFile(item.file)),
+			);
+		}
+		menu.addSeparator();
+		menu.addItem((entry) =>
+			entry
+				.setTitle("Keep all changes")
+				.setIcon("check")
+				.onClick(() => this.plugin.review.acceptEverything()),
+		);
+		menu.addItem((entry) =>
+			entry
+				.setTitle("Revert all changes")
+				.setIcon("undo-2")
+				.onClick(() => {
+					new ConfirmModal(
+						this.app,
+						"Revert all agent changes",
+						"Restore every pending note to its state before the agent edited it?",
+						"Revert all",
+						() => void this.plugin.review.revertEverything(),
+					).open();
+				}),
+		);
+		menu.showAtMouseEvent(event);
+	}
+
+	private async openReviewFile(file: string): Promise<void> {
+		const target = this.app.vault.getAbstractFileByPath(file);
+		if (!(target instanceof TFile)) return;
+		await this.app.workspace.getLeaf(false).openFile(target);
+		window.setTimeout(() => this.plugin.review.refreshFile(file), 150);
 	}
 
 	/** Central link handling: vault links open in the editor, externals in the browser. */
@@ -1776,6 +1869,20 @@ export class OpenCodeChatView extends ItemView {
 		tab.streaming = true;
 		this.renderTabs();
 		this.renderContent();
+		// Capture the pre-turn state of open notes / attached vault files so the
+		// agent's edits can be rendered and reviewed inline afterwards.
+		const reviewFiles = [tab.activeNote, ...tab.contextFiles].filter(
+			(file): file is string =>
+				typeof file === "string" &&
+				file.length > 0 &&
+				!isAbsolutePath(file) &&
+				!isPdfPath(file),
+		);
+		try {
+			await this.plugin.review.beforePrompt(tab.sessionId, reviewFiles);
+		} catch {
+			/* review is best-effort; never block the prompt */
+		}
 		// Active note + attached files, Grimoire-style XML suffix (server-side only).
 		// Vault files travel as paths; external files are inlined so the
 		// agent can always open them (paths alone often fail to resolve).
@@ -2835,6 +2942,7 @@ export class OpenCodeChatView extends ItemView {
 			case "session.execution.interrupted": {
 				if (tab) {
 					tab.streaming = false;
+					void this.plugin.review.finalizeTurn(tab.sessionId);
 					const live = this.liveAssistant.get(tab.sessionId);
 					if (live) {
 						live.remove();
@@ -2876,6 +2984,11 @@ export class OpenCodeChatView extends ItemView {
 					});
 					void this.refreshHistory();
 				}
+				break;
+			}
+			case "session.idle": {
+				// Safety net: the execution event may have been missed.
+				if (tab) void this.plugin.review.finalizeTurn(tab.sessionId);
 				break;
 			}
 			case "session.compaction.started": {
@@ -2993,7 +3106,10 @@ export class OpenCodeChatView extends ItemView {
 				if (tab) {
 					const id = String(data.id ?? "");
 					const name = String(data.name ?? "tool");
-					if (id) this.upsertLiveTool(tab, id, { name });
+					if (id) {
+						this.upsertLiveTool(tab, id, { name });
+						this.plugin.review.noteToolName(tab.sessionId, id, name);
+					}
 				}
 				break;
 			}
@@ -3025,6 +3141,11 @@ export class OpenCodeChatView extends ItemView {
 									? JSON.stringify(input, null, 2)
 									: "",
 						});
+						this.plugin.review.noteToolInput(
+							tab.sessionId,
+							id,
+							input && typeof input === "object" ? input : {},
+						);
 					}
 				}
 				break;
@@ -3033,6 +3154,13 @@ export class OpenCodeChatView extends ItemView {
 			case "session.tool.failed": {
 				if (tab) {
 					const id = String(data.id ?? "");
+					if (id && type === "session.tool.success") {
+						this.plugin.review.noteToolResult(
+							tab.sessionId,
+							id,
+							data.metadata as Record<string, unknown> | undefined,
+						);
+					}
 					const st = id ? this.liveToolState(tab.sessionId, id) : undefined;
 					if (st) {
 						const ok = type === "session.tool.success";
